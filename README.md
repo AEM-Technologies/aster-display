@@ -1,0 +1,51 @@
+# Aster Display
+
+Aster Display is a lightweight Windows utility for the AOC AG276QZD2. It controls brightness and contrast over DDC/CI, switches Windows HDR on or off for the monitor, and offers a single blue light filter in SDR. It runs as a standalone x64 executable built with C++20 and Win32.
+
+[Download Aster Display](https://github.com/AEM-Technologies/aster-display/releases/latest)
+
+## Use Aster Display
+
+1. Run `AsterDisplay.exe` in your local Windows session. If the monitor is detected but readings fail, check that DDC/CI is enabled in the monitor menu.
+2. Move the **Brightness** or **Contrast** slider. The `→` marks the requested value while the line below the slider shows the last value confirmed by the monitor. A worker thread handles monitor I/O and coalesces rapid slider changes.
+3. Click **Refresh** to read the current settings again.
+4. Enter a profile name and click **Save** to keep the available, confirmed brightness and contrast values. Select a profile and click **Apply** to recall it.
+
+### HDR and blue light filter
+
+- **Enable HDR** and **Switch to SDR** change the Windows HDR setting for the AG276QZD2. The display can briefly blank as Windows changes the signal. Brightness and contrast are read-only while HDR is enabled.
+- **Enable filter** selects the monitor's User color preset and sets its blue gain to 80% of the original value. **Disable filter** restores the original preset and gain. The filter works in SDR and its restoration data survives an app restart.
+- If the monitor's color settings change while the filter is active, use **Restore colors** to return to the saved settings. Monitor modes such as sRGB or DCI-P3 can lock color adjustments. [AOC monitor manual, Color Setup](https://www.aoc.com/api/asset/pi34001?ext=pdf&name=AG276QZD2_English)
+
+Existing profiles from the French releases remain in `%LOCALAPPDATA%\AsterEcran\profils.tsv`. The filter's restoration data remains in `HKCU\Software\AsterEcran`. Windows display and power notifications trigger a refresh after reconnection or resume. Aster identifies the AG276QZD2 by its `AOCA610` device ID and disables controls when the display target is ambiguous.
+
+## Build from source
+
+Install Visual Studio 2022 or 2026 (or the matching Build Tools), the **Desktop development with C++** workload, and Windows SDK **10.0.26100.0**. Use CMake 3.21 or later for VS 2022, or CMake 4.2 or later for VS 2026.
+
+Run from the repository in PowerShell:
+
+```powershell
+cmake -S . -B build -G "Visual Studio 18 2026" -A x64 "-DCMAKE_SYSTEM_VERSION=10.0.26100.0"
+cmake --build build --config Release
+cmake --install build --config Release --prefix dist
+```
+
+For Visual Studio 2022, use the `"Visual Studio 17 2022"` generator. The build installs `dist\AsterDisplay.exe` with a statically linked C++ runtime.
+
+## Diagnostics
+
+Close Aster Display before using the companion DDC/CI probe. With no options it detects the monitor and reads the current settings. `--capabilities` also prints the capability string. `--test-and-restore` changes brightness and contrast by one unit each in SDR and attempts to restore and confirm the original values.
+
+```powershell
+.\build\Release\DdcProbe.exe
+.\build\Release\DdcProbe.exe --capabilities
+.\build\Release\DdcProbe.exe --test-and-restore
+.\dist\AsterDisplay.exe --log aster-display.log
+```
+
+See [hardware verification](VERIFICATION.md) for measured timings and scenarios that still need testing.
+
+## License
+
+[MIT](LICENSE)

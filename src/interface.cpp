@@ -1,4 +1,5 @@
 #include "profiles.hpp"
+#include "ui_text.hpp"
 #include "worker.hpp"
 
 #include <commctrl.h>
@@ -11,12 +12,27 @@
 #include <cstring>
 #include <memory>
 #include <string_view>
+#include <utility>
 
 namespace aster {
 namespace {
 
 constexpr wchar_t windowClass[] = L"AsterEcran.Window";
 constexpr wchar_t title[] = L"Aster Display";
+constexpr wchar_t preferenceKey[] = L"Software\\AsterEcran";
+constexpr wchar_t languageValue[] = L"Language";
+constexpr DWORD choiceStyle = WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS;
+
+enum class Language : DWORD { english, french };
+constexpr std::array languageNames{L"English", L"Français"};
+
+Language loadLanguage() {
+    DWORD value{}, size = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, preferenceKey, languageValue, RRF_RT_REG_DWORD,
+                     nullptr, &value, &size) == ERROR_SUCCESS && value == static_cast<DWORD>(Language::french))
+        return Language::french;
+    return Language::english;
+}
 constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 constexpr UINT startWork = WM_APP + 2;
 constexpr int width = 576, extraHeight = 116, height = 494 + extraHeight;
@@ -28,7 +44,8 @@ constexpr COLORREF alert = RGB(255, 187, 146), ink = RGB(23, 32, 24);
 enum Id {
     refreshId = 101, saveId, applyId, nameId, profilesId, lightId, contrastId,
     statusId, profileStatusId, lightWantedId, contrastWantedId, lightDetailId, contrastDetailId,
-    hdrButtonId, blueButtonId, hdrStateId, blueStateId, modeNoticeId
+    hdrButtonId, blueButtonId, hdrStateId, blueStateId, modeNoticeId,
+    languageId, languageLabelId
 };
 
 struct Row {
@@ -77,6 +94,9 @@ private:
     LRESULT handle(UINT message, WPARAM wParam, LPARAM lParam);
     HWND control(const wchar_t* type, const wchar_t* caption, DWORD flags, int id = 0);
     void createControls();
+    void changeLanguage();
+    void updateLanguage();
+    const wchar_t* tr(ui::Text text) const { return language_ == Language::french ? text.french : text.english; }
     void layout();
     void showState();
     void showModes();
@@ -89,11 +109,14 @@ private:
     void populate(const std::wstring& selection = {});
     Values confirmedValues() const;
     void saveProfile();
+    bool confirmProfileReplacement();
+    void setProfileMessage(ui::Text message, std::wstring detail = {});
+    void showProfileMessage();
     void applyProfile();
     void profileButtons();
     void drawChrome(HDC dc);
     void drawButton(const DRAWITEMSTRUCT& item);
-    void drawProfileItem(const DRAWITEMSTRUCT& item);
+    void drawChoiceItem(const DRAWITEMSTRUCT& item);
     LRESULT drawSlider(const NMCUSTOMDRAW& item);
     int scale(int value) const { return MulDiv(value, dpi_, 96); }
 
@@ -101,13 +124,18 @@ private:
     Clock::time_point started_;
     HBRUSH background_{CreateSolidBrush(background)}, panel_{CreateSolidBrush(panel)};
     UINT dpi_{96};
+    Language language_{loadLanguage()};
+    DWORD languageError_{};
     std::array<HFONT, 4> fonts_{};
     HWND heading_{}, model_{}, status_{}, refresh_{}, profileLabel_{}, profileStatus_{};
     HWND name_{}, save_{}, profiles_{}, apply_{};
+    HWND languageLabel_{}, languageSelector_{};
     HWND hdrLabel_{}, hdrButton_{}, hdrState_{}, blueLabel_{}, blueButton_{}, blueState_{}, modeNotice_{};
     std::array<Row, codes.size()> rows_{};
     Snapshot snapshot_{};
     ProfileStore store_;
+    std::optional<ui::Text> profileMessage_;
+    std::wstring profileDetail_;
     std::unique_ptr<Worker> worker_;
     HPOWERNOTIFY powerNotification_{};
     HDEVNOTIFY monitorNotification_{};
@@ -127,33 +155,68 @@ HWND App::control(const wchar_t* type, const wchar_t* caption, DWORD flags, int 
 void App::createControls() {
     heading_ = control(WC_STATICW, title, SS_LEFT);
     model_ = control(WC_STATICW, L"AOC AG276QZD2", SS_LEFT);
-    status_ = control(WC_STATICW, L"Finding the monitor…", SS_LEFT, statusId);
-    refresh_ = control(WC_BUTTONW, L"&Refresh", WS_TABSTOP | BS_OWNERDRAW | WS_DISABLED, refreshId);
-    hdrLabel_ = control(WC_STATICW, L"Windows HDR", SS_LEFT);
-    hdrButton_ = control(WC_BUTTONW, L"Enable &HDR", WS_TABSTOP | BS_OWNERDRAW | WS_DISABLED, hdrButtonId);
-    hdrState_ = control(WC_STATICW, L"—", SS_LEFT, hdrStateId);
-    blueLabel_ = control(WC_STATICW, L"Blue light filter", SS_LEFT);
-    blueButton_ = control(WC_BUTTONW, L"&Enable filter", WS_TABSTOP | BS_OWNERDRAW | WS_DISABLED, blueButtonId);
-    blueState_ = control(WC_STATICW, L"—", SS_LEFT, blueStateId);
+    status_ = control(WC_STATICW, L"", SS_LEFT, statusId);
+    languageLabel_ = control(WC_STATICW, L"", SS_LEFT, languageLabelId);
+    languageSelector_ = control(WC_COMBOBOXW, L"", choiceStyle, languageId);
+    for (const auto name : languageNames)
+        SendMessageW(languageSelector_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
+    SendMessageW(languageSelector_, CB_SETCURSEL, static_cast<WPARAM>(language_), 0);
+    refresh_ = control(WC_BUTTONW, L"", WS_TABSTOP | BS_OWNERDRAW | WS_DISABLED, refreshId);
+    hdrLabel_ = control(WC_STATICW, L"", SS_LEFT);
+    hdrButton_ = control(WC_BUTTONW, L"", WS_TABSTOP | BS_OWNERDRAW | WS_DISABLED, hdrButtonId);
+    hdrState_ = control(WC_STATICW, L"", SS_LEFT, hdrStateId);
+    blueLabel_ = control(WC_STATICW, L"", SS_LEFT);
+    blueButton_ = control(WC_BUTTONW, L"", WS_TABSTOP | BS_OWNERDRAW | WS_DISABLED, blueButtonId);
+    blueState_ = control(WC_STATICW, L"", SS_LEFT, blueStateId);
     modeNotice_ = control(WC_STATICW, L"", SS_LEFT, modeNoticeId);
     for (size_t i = 0; i < rows_.size(); ++i) {
         auto& row = rows_[i];
-        row.label = control(WC_STATICW, names[i], SS_LEFT);
+        row.label = control(WC_STATICW, L"", SS_LEFT);
         row.wanted = control(WC_STATICW, L"—", SS_RIGHT, i == 0 ? lightWantedId : contrastWantedId);
-        row.slider = control(TRACKBAR_CLASSW, names[i],
+        row.slider = control(TRACKBAR_CLASSW, L"",
             WS_TABSTOP | WS_DISABLED | TBS_NOTICKS | TBS_TOOLTIPS, i == 0 ? lightId : contrastId);
-        row.detail = control(WC_STATICW, L"Last confirmed value  —", SS_LEFT,
+        row.detail = control(WC_STATICW, L"", SS_LEFT,
             i == 0 ? lightDetailId : contrastDetailId);
         SendMessageW(row.slider, TBM_SETRANGE, FALSE, MAKELONG(0, 100));
     }
-    profileLabel_ = control(WC_STATICW, L"Local profiles", SS_LEFT);
+    profileLabel_ = control(WC_STATICW, L"", SS_LEFT);
     name_ = control(WC_EDITW, L"", WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, nameId);
     SendMessageW(name_, EM_SETLIMITTEXT, 40, 0);
-    SendMessageW(name_, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Profile name"));
-    save_ = control(WC_BUTTONW, L"&Save", WS_TABSTOP | BS_OWNERDRAW | WS_DISABLED, saveId);
-    profiles_ = control(WC_COMBOBOXW, L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, profilesId);
-    apply_ = control(WC_BUTTONW, L"&Apply", WS_TABSTOP | BS_OWNERDRAW | WS_DISABLED, applyId);
+    save_ = control(WC_BUTTONW, L"", WS_TABSTOP | BS_OWNERDRAW | WS_DISABLED, saveId);
+    profiles_ = control(WC_COMBOBOXW, L"", choiceStyle | WS_VSCROLL, profilesId);
+    apply_ = control(WC_BUTTONW, L"", WS_TABSTOP | BS_OWNERDRAW | WS_DISABLED, applyId);
     profileStatus_ = control(WC_STATICW, L"", SS_LEFT, profileStatusId);
+}
+
+void App::changeLanguage() {
+    const auto selected = SendMessageW(languageSelector_, CB_GETCURSEL, 0, 0);
+    if (selected < 0 || selected >= static_cast<LRESULT>(languageNames.size()) ||
+        static_cast<Language>(selected) == language_)
+        return;
+
+    language_ = static_cast<Language>(selected);
+    const auto value = static_cast<DWORD>(language_);
+    languageError_ = static_cast<DWORD>(RegSetKeyValueW(HKEY_CURRENT_USER, preferenceKey, languageValue,
+        REG_DWORD, &value, sizeof(value)));
+    updateLanguage();
+}
+
+void App::updateLanguage() {
+    setText(languageLabel_, tr(ui::languageLabel));
+    setText(refresh_, tr(ui::refresh));
+    setText(hdrLabel_, tr(ui::hdrLabel));
+    setText(blueLabel_, tr(ui::blueLabel));
+    for (size_t i = 0; i < rows_.size(); ++i) {
+        setText(rows_[i].label, tr(ui::controls[i]));
+        setText(rows_[i].slider, tr(ui::controls[i]));
+    }
+    setText(profileLabel_, tr(ui::localProfiles));
+    SendMessageW(name_, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(tr(ui::profileName)));
+    setText(save_, tr(ui::save));
+    setText(apply_, tr(ui::apply));
+    showProfileMessage();
+    InvalidateRect(profiles_, nullptr, FALSE);
+    showState();
 }
 
 void App::layout() {
@@ -168,8 +231,14 @@ void App::layout() {
         SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(fonts_[face]), FALSE);
         MoveWindow(child, scale(x), scale(y), scale(w), scale(h), TRUE);
     };
+    for (const auto combo : {languageSelector_, profiles_}) {
+        SendMessageW(combo, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), scale(22));
+        SendMessageW(combo, CB_SETITEMHEIGHT, 0, scale(25));
+    }
     put(heading_, 2, 28, 13, 295, 44);
     put(model_, 0, 29, 62, 270, 21);
+    put(languageLabel_, 1, 362, 30, 64, 21);
+    put(languageSelector_, 0, 431, 25, 117, 104);
     put(status_, 1, 46, 90, 365, 35);
     put(refresh_, 0, 431, 74, 117, 36);
     put(hdrLabel_, 0, 41, 135, 229, 21);
@@ -190,8 +259,6 @@ void App::layout() {
     put(profileLabel_, 0, 28, 357 + extraHeight, 220, 24);
     put(name_, 0, 28, 384 + extraHeight, 328, 29);
     put(save_, 0, 367, 383 + extraHeight, 181, 31);
-    SendMessageW(profiles_, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), scale(22));
-    SendMessageW(profiles_, CB_SETITEMHEIGHT, 0, scale(25));
     put(profiles_, 0, 28, 423 + extraHeight, 328, 170);
     put(apply_, 0, 367, 421 + extraHeight, 181, 31);
     put(profileStatus_, 1, 28, 460 + extraHeight, 520, 28);
@@ -241,12 +308,12 @@ void App::drawButton(const DRAWITEMSTRUCT& item) {
     }
 }
 
-void App::drawProfileItem(const DRAWITEMSTRUCT& item) {
+void App::drawChoiceItem(const DRAWITEMSTRUCT& item) {
     const bool selected = (item.itemState & ODS_SELECTED) && !(item.itemState & ODS_COMBOBOXEDIT);
     fill(item.hDC, item.rcItem, selected ? accent : panel);
     wchar_t caption[41]{};
     if (item.itemID == static_cast<UINT>(-1))
-        wcscpy_s(caption, L"Select a profile");
+        wcscpy_s(caption, tr(item.CtlID == profilesId ? ui::pickProfile : ui::languageLabel));
     else
         SendMessageW(item.hwndItem, CB_GETLBTEXT, item.itemID, reinterpret_cast<LPARAM>(caption));
     SetBkMode(item.hDC, TRANSPARENT);
@@ -321,20 +388,25 @@ void App::showRow(size_t i) {
     if (row.requested)
         wanted = L"→ " + wanted;
     setText(row.wanted, wanted);
-    std::wstring detail = L"Last confirmed value  ";
+    std::wstring detail = tr(ui::lastConfirmed);
     detail += setting.last ? std::to_wstring(setting.last->value) : L"—";
+    const auto addDetail = [&](ui::Text message, DWORD error = 0) {
+        detail += L"   ·   ";
+        detail += tr(message);
+        detail += hexError(error);
+    };
     if (row.requested && setting.completed < row.revision) {
-        detail += systemSleep_ || displayOff_ ? L"   ·   Display is asleep" : L"   ·   Applying…";
+        addDetail(systemSleep_ || displayOff_ ? ui::displayAsleep : ui::applying);
     } else if (row.requested && setting.completed == row.revision) {
         switch (setting.result) {
-        case Result::refused: detail += L"   ·   Monitor rejected the command" + hexError(setting.writeError); break;
-        case Result::different: detail += L"   ·   Monitor returned a different value"; break;
-        case Result::unverified: detail += L"   ·   Could not confirm the change"; break;
-        case Result::blocked: detail += L"   ·   Request interrupted or unavailable"; break;
+        case Result::refused: addDetail(ui::writeRefused, setting.writeError); break;
+        case Result::different: addDetail(ui::differentValue); break;
+        case Result::unverified: addDetail(ui::unverified); break;
+        case Result::blocked: addDetail(ui::blocked); break;
         default: break;
         }
     } else if (setting.readError && !waiting_) {
-        detail += L"   ·   Could not read the monitor" + hexError(setting.readError);
+        addDetail(ui::readError, setting.readError);
     }
     setText(row.detail, detail);
 }
@@ -342,27 +414,27 @@ void App::showRow(size_t i) {
 void App::showState() {
     std::wstring status;
     if (systemSleep_ || displayOff_) {
-        status = L"Display is asleep";
+        status = tr(ui::displayAsleep);
     } else if (snapshot_.screen == Screen::searching) {
-        status = L"Finding the monitor…";
+        status = tr(ui::finding);
     } else if (waiting_ || snapshot_.reading) {
-        status = L"Reading monitor settings…";
+        status = tr(ui::reading);
     } else {
         switch (snapshot_.screen) {
         case Screen::ready:
             status = std::any_of(snapshot_.settings.begin(), snapshot_.settings.end(),
                       [](const auto& setting) { return setting.available; })
-                ? L"Connected · SDR" : L"Connected · DDC/CI is not responding";
+                ? tr(ui::ready) : tr(ui::notResponding);
             break;
-        case Screen::unplugged: status = L"AG276QZD2 is disconnected or inactive"; break;
-        case Screen::asleep: status = L"Display is asleep"; break;
+        case Screen::unplugged: status = tr(ui::disconnected); break;
+        case Screen::asleep: status = tr(ui::displayAsleep); break;
         case Screen::hdr:
-            status = snapshot_.hdr.active == Hdr::on ? L"HDR active · settings are read-only" :
-                L"HDR enabled · HDR signal inactive";
+            status = snapshot_.hdr.active == Hdr::on ? tr(ui::hdrReadOnly) :
+                tr(ui::hdrSignalOff);
             break;
-        case Screen::hdrUnknown: status = L"HDR state unknown · settings are read-only"; break;
-        case Screen::unavailable: status = L"Display unavailable" + hexError(snapshot_.error); break;
-        case Screen::ambiguous: status = L"Mirrored or ambiguous display"; break;
+        case Screen::hdrUnknown: status = tr(ui::hdrUnknown); break;
+        case Screen::unavailable: status = tr(ui::displayUnavailable) + hexError(snapshot_.error); break;
+        case Screen::ambiguous: status = tr(ui::ambiguous); break;
         default: break;
         }
     }
@@ -384,28 +456,28 @@ void App::showModes() {
     const bool canHdr = hdr.supported && hdr.enabled.has_value() && snapshot_.screen != Screen::ambiguous;
     const bool canBlue = blue.mode != Blue::unavailable && snapshot_.screen == Screen::ready;
 
-    setText(hdrButton_, hdrOn ? L"Switch &to SDR" : L"Enable &HDR");
-    setText(blueButton_, blue.mode == Blue::restore ? L"Restore &colors" :
-        blue.mode == Blue::on ? L"Disable &filter" : L"&Enable filter");
+    setText(hdrButton_, hdrOn ? tr(ui::goSdr) : tr(ui::enableHdr));
+    setText(blueButton_, blue.mode == Blue::restore ? tr(ui::restoreColors) :
+        blue.mode == Blue::on ? tr(ui::disableFilter) : tr(ui::enableFilter));
     EnableWindow(hdrButton_, idle && canHdr);
     EnableWindow(blueButton_, idle && canBlue);
 
-    setText(hdrState_, modePending() && lastMode_ == Mode::hdr ? L"Switching display mode…" :
-        !canHdr || systemSleep_ || displayOff_ ? L"Unavailable" :
-        hdrOn ? hdr.active == Hdr::on ? L"HDR active" : L"HDR enabled in Windows" :
-        hdr.active == Hdr::on ? L"Switching to SDR…" : L"SDR");
+    setText(hdrState_, modePending() && lastMode_ == Mode::hdr ? tr(ui::switchingMode) :
+        !canHdr || systemSleep_ || displayOff_ ? tr(ui::unavailable) :
+        hdrOn ? hdr.active == Hdr::on ? tr(ui::hdrActive) : tr(ui::hdrEnabled) :
+        hdr.active == Hdr::on ? tr(ui::switchingSdr) : L"SDR");
 
     std::wstring filterState;
     if (modePending() && lastMode_ == Mode::blue)
-        filterState = L"Applying color settings…";
+        filterState = tr(ui::applyingColors);
     else if (snapshot_.screen == Screen::hdr || snapshot_.screen == Screen::hdrUnknown)
-        filterState = L"Available in SDR";
+        filterState = tr(ui::sdrOnly);
     else {
         switch (blue.mode) {
-        case Blue::off: filterState = L"Off"; break;
-        case Blue::on: filterState = L"On · warmer image"; break;
-        case Blue::restore: filterState = L"Previous colors can be restored"; break;
-        case Blue::unavailable: filterState = L"Unavailable"; break;
+        case Blue::off: filterState = tr(ui::filterOff); break;
+        case Blue::on: filterState = tr(ui::filterOn); break;
+        case Blue::restore: filterState = tr(ui::filterRestore); break;
+        case Blue::unavailable: filterState = tr(ui::unavailable); break;
         }
     }
     setText(blueState_, filterState);
@@ -414,13 +486,15 @@ void App::showModes() {
     if (lastMode_ && !modePending() && snapshot_.modeError) {
         const auto error = snapshot_.modeError;
         if (error == ERROR_OPERATION_ABORTED)
-            notice = L"Request interrupted. Refresh the display and try again.";
+            notice = tr(ui::interruptedMode);
         else if (*lastMode_ == Mode::hdr)
-            notice = (error == ERROR_RETRY ? L"Could not confirm the HDR state" : L"Windows rejected the HDR change") + hexError(error);
+            notice = (error == ERROR_RETRY ? tr(ui::hdrUnconfirmed) : tr(ui::hdrRejected)) + hexError(error);
         else
-            notice = L"Could not change the color settings" + hexError(error);
+            notice = tr(ui::colorChangeError) + hexError(error);
     } else if (blue.error && snapshot_.screen == Screen::ready) {
-        notice = L"Could not read the filter state" + hexError(blue.error);
+        notice = tr(ui::filterReadError) + hexError(blue.error);
+    } else if (languageError_) {
+        notice = tr(ui::saveLanguageError) + hexError(languageError_);
     }
     setText(modeNotice_, notice);
 }
@@ -509,21 +583,46 @@ void App::profileButtons() {
     EnableWindow(apply_, connected && SendMessageW(profiles_, CB_GETCURSEL, 0, 0) != CB_ERR);
 }
 
+void App::setProfileMessage(ui::Text message, std::wstring detail) {
+    profileMessage_ = message;
+    profileDetail_ = std::move(detail);
+    showProfileMessage();
+}
+
+void App::showProfileMessage() {
+    setText(profileStatus_, profileMessage_ ? tr(*profileMessage_) + profileDetail_ : std::wstring{});
+}
+
+bool App::confirmProfileReplacement() {
+    const TASKDIALOG_BUTTON buttons[]{{IDYES, tr(ui::replace)}, {IDCANCEL, tr(ui::cancel)}};
+    TASKDIALOGCONFIG dialog{};
+    dialog.cbSize = sizeof(dialog);
+    dialog.hwndParent = window;
+    dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+    dialog.pszWindowTitle = title;
+    dialog.pszMainInstruction = tr(ui::profileReplace);
+    dialog.cButtons = static_cast<UINT>(std::size(buttons));
+    dialog.pButtons = buttons;
+    dialog.nDefaultButton = IDCANCEL;
+
+    int selected{};
+    return SUCCEEDED(TaskDialogIndirect(&dialog, &selected, nullptr, nullptr)) && selected == IDYES;
+}
+
 void App::saveProfile() {
     wchar_t name[41]{};
     GetWindowTextW(name_, name, static_cast<int>(std::size(name)));
     const auto values = confirmedValues();
     if (const auto previous = store_.entries().find(name); previous != store_.entries().end() &&
         previous->second != values &&
-        MessageBoxW(window, L"Replace the settings saved in this profile?", title,
-            MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES)
+        !confirmProfileReplacement())
         return;
 
     if (store_.save(name, values)) {
         populate(name);
-        setText(profileStatus_, L"Profile saved · " + std::wstring(name));
+        setProfileMessage(ui::profileSaved, name);
     } else {
-        setText(profileStatus_, L"Could not save the local profile.");
+        setProfileMessage(ui::profileSaveError);
     }
 }
 
@@ -548,9 +647,10 @@ void App::applyProfile() {
             ++applied;
         }
     }
-    setText(profileStatus_, !applied ? L"The profile settings are unavailable." :
-        skipped ? L"Profile requested · some settings are unavailable." :
-        L"Profile requested · " + entry->first);
+    if (!applied || skipped)
+        setProfileMessage(applied ? ui::profilePartial : ui::profileUnavailable);
+    else
+        setProfileMessage(ui::profileRequested, entry->first);
 }
 
 LRESULT CALLBACK App::dispatch(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -569,6 +669,7 @@ LRESULT App::handle(UINT message, WPARAM wParam, LPARAM lParam) {
         dpi_ = GetDpiForWindow(window);
         createControls();
         layout();
+        updateLanguage();
         return 0;
     case startWork: {
         worker_ = std::make_unique<Worker>(window, journal_);
@@ -583,7 +684,7 @@ LRESULT App::handle(UINT message, WPARAM wParam, LPARAM lParam) {
         if (store_.load())
             populate();
         else
-            setText(profileStatus_, L"Could not read the local profiles file.");
+            setProfileMessage(ui::profileLoadError);
         showState();
         return 0;
     }
@@ -608,6 +709,7 @@ LRESULT App::handle(UINT message, WPARAM wParam, LPARAM lParam) {
         case blueButtonId: if (HIWORD(wParam) == BN_CLICKED) requestMode(Mode::blue); break;
         case nameId: if (HIWORD(wParam) == EN_CHANGE) profileButtons(); break;
         case profilesId: if (HIWORD(wParam) == CBN_SELCHANGE) profileButtons(); break;
+        case languageId: if (HIWORD(wParam) == CBN_SELCHANGE) changeLanguage(); break;
         case saveId: if (HIWORD(wParam) == BN_CLICKED && IsWindowEnabled(save_)) saveProfile(); break;
         case applyId: if (HIWORD(wParam) == BN_CLICKED && IsWindowEnabled(apply_)) applyProfile(); break;
         }
@@ -655,7 +757,7 @@ LRESULT App::handle(UINT message, WPARAM wParam, LPARAM lParam) {
     }
     case WM_MEASUREITEM: {
         auto& item = *reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
-        if (item.CtlID == profilesId) {
+        if (item.CtlID == profilesId || item.CtlID == languageId) {
             item.itemHeight = scale(25);
             return TRUE;
         }
@@ -663,8 +765,8 @@ LRESULT App::handle(UINT message, WPARAM wParam, LPARAM lParam) {
     }
     case WM_DRAWITEM: {
         const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
-        if (item.CtlID == profilesId)
-            drawProfileItem(item);
+        if (item.CtlID == profilesId || item.CtlID == languageId)
+            drawChoiceItem(item);
         else
             drawButton(item);
         return TRUE;
@@ -684,6 +786,7 @@ LRESULT App::handle(UINT message, WPARAM wParam, LPARAM lParam) {
         });
         const bool wants = child == rows_[0].wanted || child == rows_[1].wanted;
         const bool secondary = child == status_ || child == profileStatus_ || child == hdrState_ || child == blueState_ ||
+            child == languageLabel_ ||
             child == rows_[0].detail || child == rows_[1].detail;
         SetBkColor(dc, inside ? panel : background);
         SetTextColor(dc, child == modeNotice_ ? alert : wants ? accent : secondary ? muted : foreground);

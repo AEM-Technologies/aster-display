@@ -6,6 +6,8 @@ Aster Display is a lightweight Windows utility for the AOC AG276QZD2. It control
 
 ## Use Aster Display
 
+Use the **Language** selector in the top right to switch between **English** and **Français**. The interface updates immediately and remembers your choice after restarting. English is the default.
+
 1. Run `AsterDisplay.exe` in your local Windows session. If the monitor is detected but readings fail, check that DDC/CI is enabled in the monitor menu.
 2. Move the **Brightness** or **Contrast** slider. The `→` marks the requested value while the line below the slider shows the last value confirmed by the monitor. A worker thread handles monitor I/O and coalesces rapid slider changes.
 3. Click **Refresh** to read the current settings again.

@@ -12,7 +12,6 @@ using Clock = std::chrono::steady_clock;
 enum class Hdr { unknown, off, on };
 
 inline constexpr std::array<BYTE, 2> codes{0x10, 0x12};
-inline constexpr std::array names{L"Brightness", L"Contrast"};
 
 struct Target {
     HMONITOR logical{};

@@ -52,3 +52,7 @@ Physical disconnection, actual display or PC sleep, hardware write refusals, HDM
 ## English release (v1.2.0)
 
 The release build was tested on the same hardware. The English interface displayed and confirmed brightness and contrast, enabled and disabled Windows HDR, and restored the previous color settings after applying the blue light filter. The application also loaded and recalled a profile in the original file format. The standalone probe confirmed the final display state in SDR.
+
+## Language selector (v1.2.1)
+
+The Windows x64 release switched both ways between English and French through the dropdown and retained each selection after restarting. Profile status messages updated in place, and the profile replacement dialog displayed localized buttons. Brightness and contrast remained at their original values during the language tests.

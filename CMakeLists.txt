@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(AsterDisplay VERSION 1.2.0 LANGUAGES CXX RC)
+project(AsterDisplay VERSION 1.2.1 LANGUAGES CXX RC)
 
 if(NOT WIN32 OR NOT MSVC)
     message(FATAL_ERROR "Aster Display requires Windows and MSVC.")

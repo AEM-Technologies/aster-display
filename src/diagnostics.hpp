@@ -3,6 +3,7 @@
 #include "monitor.hpp"
 #include <cstdio>
 #include <mutex>
+#include <share.h>
 
 namespace aster {
 
@@ -10,7 +11,7 @@ class Journal {
 public:
     Journal(const wchar_t* path, Clock::time_point start) : start_(start) {
         if (path)
-            _wfopen_s(&file_, path, L"w");
+            file_ = _wfsopen(path, L"w", _SH_DENYWR);
     }
     ~Journal() { if (file_) fclose(file_); }
     Journal(const Journal&) = delete;

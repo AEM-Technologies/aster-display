@@ -56,3 +56,22 @@ The release build was tested on the same hardware. The English interface display
 ## Language selector (v1.2.1)
 
 The Windows x64 release switched both ways between English and French through the dropdown and retained each selection after restarting. Profile status messages updated in place, and the profile replacement dialog displayed localized buttons. Brightness and contrast remained at their original values during the language tests.
+
+## Version 2 preview
+
+The release build was tested over DisplayPort on the AG276QZD2 with a GeForce RTX 4070 Laptop GPU. It applied and confirmed monitor volume, mute and unmute across an application restart, sRGB and DCI-P3, the refresh rate counter setting, the crosshair setting, USB charging, Light FX intensity, fixed and breathing effects, and all three custom RGB channels. The monitor selected the custom pattern on entry to the fixed effect and restored the rainbow pattern on return to breathing. The independent probe confirmed the original values after the test. The input-change dialog was cancelled before any command was sent from Aster.
+
+Windows HDR was switched on and off. The new controls were read-only in HDR and recovered in SDR. Simulated suspend and resume also disabled and recovered the controls. The new pages switched live between English and French. An existing-format profile was saved, loaded after restart and applied on hardware. Six rapid brightness positions produced one write at the final value.
+
+| Measurement | Observed time |
+| --- | ---: |
+| First paint, two preview launches | 120–125 ms |
+| First opening of the Monitor page | 282 ms |
+| Option input to local update | 1.1–4.3 ms |
+| Win32 text round trip during option discovery | 0.18 ms |
+| Standard DDC/CI read of volume, mute or input | 54–63 ms |
+| Extended DDC/CI read, including bus pacing | 123–140 ms |
+| Volume change to confirmation, including coalescing | 210–213 ms |
+| Extended option change to confirmation, including coalescing | 400–434 ms |
+
+Switching the actual video input, visual confirmation of the overlays, charging current, USB lighting synchronization, and additional GPU and connection configurations need further testing. See [v2 investigation notes](V2_NOTES.md) for OLED Care and RGB coverage.

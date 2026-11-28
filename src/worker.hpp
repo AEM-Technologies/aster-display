@@ -2,6 +2,7 @@
 
 #include "diagnostics.hpp"
 #include "blue_filter.hpp"
+#include "monitor_options.hpp"
 #include <condition_variable>
 #include <cstdint>
 #include <thread>
@@ -32,8 +33,11 @@ struct Snapshot {
     BlueStatus blue;
     uint64_t modeCompleted{};
     DWORD modeError{};
-    std::array<Setting, codes.size()> settings{};
+    std::array<Setting, optionCount> settings{};
 };
+
+bool optionAvailable(const Snapshot& state, size_t option);
+bool nativeGamut(const Snapshot& state);
 
 class Worker {
 public:
@@ -69,6 +73,7 @@ private:
     void publish();
     bool inspect(bool force);
     void refreshReadings();
+    void refreshOption(size_t option);
     bool sleepingOrStopping();
     void blocked(size_t setting, uint64_t revision);
     void cancelPending();
@@ -83,8 +88,8 @@ private:
     bool sleeping_{};
     uint64_t refresh_{1};
     uint64_t generation_{};
-    std::array<uint64_t, codes.size()> cancelled_{};
-    std::array<std::optional<Request>, codes.size()> pending_{};
+    std::array<uint64_t, optionCount> cancelled_{};
+    std::array<std::optional<Request>, optionCount> pending_{};
     std::optional<ModeRequest> pendingMode_;
     Snapshot delivered_;
 
@@ -92,8 +97,10 @@ private:
     Snapshot state_;
     std::optional<Target> target_;
     Monitor monitor_;
+    MonitorOptions options_;
     std::wstring lastPath_;
     Clock::time_point retryAt_{};
+    size_t nextOption_{optionCount};
     std::thread thread_;
 };
 

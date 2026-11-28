@@ -1,4 +1,5 @@
 #include "monitor.hpp"
+#include "option_text.hpp"
 
 #include <highlevelmonitorconfigurationapi.h>
 #include <lowlevelmonitorconfigurationapi.h>
@@ -39,6 +40,23 @@ static int probe(std::wstring_view mode) {
     std::cout << '\n';
     if (opened)
         return 1;
+
+    if (mode == L"--options") {
+        MonitorOptions options;
+        const auto driverError = options.bind(target);
+        std::cout << "Extended DDC/CI transport";
+        printError(driverError);
+        std::cout << '\n';
+        for (size_t i = profileOptionCount; i < optionCount; ++i) {
+            start = Clock::now();
+            const auto reading = options.read(monitor.handle(), i);
+            std::wcout << ui::optionLabels[i].english;
+            std::cout << ' ' << reading.value << '/' << reading.maximum << " read " << ms(start) << " ms";
+            printError(reading.error);
+            std::cout << '\n';
+        }
+        return 0;
+    }
 
     if (mode == L"--capabilities") {
         DWORD length{};
@@ -127,8 +145,8 @@ static int probe(std::wstring_view mode) {
 
 int wmain(int argc, wchar_t** argv) {
     const std::wstring_view mode = argc > 1 ? argv[1] : L"";
-    if (argc > 2 || (!mode.empty() && mode != L"--capabilities" && mode != L"--test-and-restore")) {
-        std::cout << "DdcProbe [--capabilities | --test-and-restore]\n";
+    if (argc > 2 || (!mode.empty() && mode != L"--capabilities" && mode != L"--test-and-restore" && mode != L"--options")) {
+        std::cout << "DdcProbe [--capabilities | --test-and-restore | --options]\n";
         return 2;
     }
     int status{};

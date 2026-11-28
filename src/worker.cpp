@@ -6,6 +6,41 @@
 namespace aster {
 using namespace std::chrono_literals;
 
+namespace {
+constexpr wchar_t muteVolumeKey[] = L"Software\\AsterEcran\\VolumeBeforeMute";
+
+std::optional<DWORD> savedVolume(const Target& target) {
+    DWORD value{}, size = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, muteVolumeKey, target.path.c_str(), RRF_RT_REG_DWORD,
+                     nullptr, &value, &size) != ERROR_SUCCESS || !value || !validOption(volume, value))
+        return {};
+    return value;
+}
+
+void clearSavedVolume(const Target& target) {
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, muteVolumeKey, target.path.c_str());
+}
+}
+
+bool nativeGamut(const Snapshot& state) {
+    const auto& current = state.settings[gamut];
+    return !current.available || !current.last || current.last->value == 0;
+}
+
+bool optionAvailable(const Snapshot& state, size_t option) {
+    const auto confirmed = [&](size_t index, DWORD value) {
+        const auto& setting = state.settings[index];
+        return setting.available && setting.last && setting.last->value == value;
+    };
+    if (state.screen != Screen::ready || !state.settings[option].available)
+        return false;
+    if (option == gamut)
+        return state.blue.mode == Blue::off || !nativeGamut(state);
+    if (option >= lightEffect && (!state.settings[lightLevel].available || confirmed(lightLevel, 0)))
+        return false;
+    return option < lightRed || (confirmed(lightEffect, 2) && confirmed(lightPattern, 4));
+}
+
 Worker::Worker(HWND window, Journal& journal)
     : window_(window), journal_(journal), thread_([this] { run(); }) {}
 
@@ -115,8 +150,10 @@ bool Worker::inspect(bool force) {
     const bool differentMonitor = discovered.target && lastPath_ != discovered.target->path;
     if (discovered.target)
         lastPath_ = discovered.target->path;
-    if (changed || force || !discovered.target)
+    if (changed || force || !discovered.target) {
         monitor_.close();
+        options_.unbind();
+    }
     target_ = std::move(discovered.target);
 
     if (!target_) {
@@ -149,6 +186,7 @@ bool Worker::inspect(bool force) {
                 setting.last.reset();
         }
         state_.reading = monitor_.handle() != nullptr;
+        nextOption_ = state_.reading ? profileOptionCount : optionCount;
         publish();
         return state_.reading;
     }
@@ -159,7 +197,7 @@ bool Worker::inspect(bool force) {
 
 void Worker::refreshReadings() {
     bool failed = false;
-    for (size_t i = 0; i < state_.settings.size() && !sleepingOrStopping(); ++i) {
+    for (size_t i = 0; i < profileOptionCount && !sleepingOrStopping(); ++i) {
         auto& value = state_.settings[i];
         const auto start = Clock::now();
         const auto reading = read(monitor_.handle(), i);
@@ -175,6 +213,18 @@ void Worker::refreshReadings() {
     const bool blueReadFailed = state_.blue.mode == Blue::restore && state_.blue.error;
     retryAt_ = failed || blueReadFailed ? Clock::now() + 6s : Clock::time_point::max();
     state_.reading = false;
+    publish();
+}
+
+void Worker::refreshOption(size_t option) {
+    auto& value = state_.settings[option];
+    const auto start = Clock::now();
+    const auto reading = options_.read(monitor_.handle(), option);
+    value.available = reading.ok();
+    value.readError = reading.error;
+    if (reading.ok())
+        value.last = reading;
+    journal_.event("option-read", start, static_cast<int>(option), reading.value, reading.error);
     publish();
 }
 
@@ -196,22 +246,48 @@ void Worker::apply(size_t i, const Request& request) {
             return;
         }
     }
-    if (interrupted || state_.screen != Screen::ready || !value.available ||
-        !value.last || request.value > value.last->maximum) {
+    if (interrupted || !optionAvailable(state_, i) || !value.last ||
+        !validOption(i, request.value) || request.value > value.last->maximum ||
+        (i == gamut && request.value != 0 && state_.blue.mode != Blue::off)) {
         blocked(i, request.revision);
         publish();
         return;
     }
 
+    if (i == mute && request.value == 1) {
+        const auto previous = options_.read(monitor_.handle(), volume);
+        if (!previous.ok() || sleepingOrStopping() || (previous.value &&
+            RegSetKeyValueW(HKEY_CURRENT_USER, muteVolumeKey, target_->path.c_str(),
+                           REG_DWORD, &previous.value, sizeof(previous.value)) != ERROR_SUCCESS)) {
+            blocked(i, request.revision);
+            publish();
+            return;
+        }
+        if (!previous.value)
+            clearSavedVolume(*target_);
+    }
     auto start = Clock::now();
-    const DWORD written = write(monitor_.handle(), i, request.value);
+    DWORD written = options_.write(monitor_.handle(), i, request.value);
     journal_.event("write", start, static_cast<int>(i), request.value, written);
 
     Reading actual{0, 0, ERROR_RETRY};
     if (!sleepingOrStopping()) {
         start = Clock::now();
-        actual = read(monitor_.handle(), i);
+        actual = options_.read(monitor_.handle(), i);
         journal_.event("confirm", start, static_cast<int>(i), actual.value, actual.error);
+    }
+    // This firmware reads zero volume while muted and can ignore VCP unmute.
+    if (i == mute && request.value == 2 && actual.ok() && actual.value == 1 && !sleepingOrStopping()) {
+        if (const auto previous = savedVolume(*target_)) {
+            start = Clock::now();
+            written = options_.write(monitor_.handle(), volume, *previous);
+            journal_.event("unmute-volume", start, -1, *previous, written);
+            if (!sleepingOrStopping()) {
+                start = Clock::now();
+                actual = options_.read(monitor_.handle(), mute);
+                journal_.event("confirm", start, static_cast<int>(i), actual.value, actual.error);
+            }
+        }
     }
     value.available = actual.ok();
     value.readError = actual.error;
@@ -226,6 +302,20 @@ void Worker::apply(size_t i, const Request& request) {
         actual.value == request.value ? Result::confirmed : Result::different;
     publish();
     journal_.event("request-done", request.due - 85ms, static_cast<int>(i), request.value, written);
+    if (i == gamut && !sleepingOrStopping())
+        refreshReadings();
+    if ((i == mute || i == volume) && !sleepingOrStopping()) {
+        refreshOption(i == mute ? volume : mute);
+        const auto& audio = state_.settings[mute];
+        if (audio.available && audio.last && audio.last->value == 2)
+            clearSavedVolume(*target_);
+    }
+    if (i == lightLevel || i == lightEffect || i == lightPattern) {
+        nextOption_ = std::min(nextOption_, i + 1);
+        for (size_t dependent = i + 1; dependent < optionCount; ++dependent)
+            state_.settings[dependent].available = false;
+        publish();
+    }
 }
 
 void Worker::checkBlue() {
@@ -271,7 +361,7 @@ void Worker::applyMode(const ModeRequest& request) {
             if (!sleepingOrStopping() && inspect(true))
                 refreshReadings();
         } else if (state_.screen == Screen::ready) {
-            error = setBlue(*target_, monitor_.handle(), request.enabled, [&] {
+            error = !nativeGamut(state_) ? ERROR_NOT_SUPPORTED : setBlue(*target_, monitor_.handle(), request.enabled, [&] {
                 if (sleepingOrStopping())
                     return false;
                 const auto current = detect();
@@ -301,7 +391,7 @@ void Worker::applyMode(const ModeRequest& request) {
 void Worker::run() {
     auto nextCheck = Clock::now();
     for (;;) {
-        bool sleeping{}, check{}, hasCancelled{};
+        bool sleeping{}, check{}, hasCancelled{}, readExtra{};
         uint64_t refreshNumber{};
         std::optional<Request> request;
         std::optional<ModeRequest> mode;
@@ -339,9 +429,10 @@ void Worker::run() {
                 }
                 if (deadline <= now)
                     request = std::exchange(pending_[index], std::nullopt);
+                readExtra = nextOption_ < optionCount && deadline > now + 120ms;
             }
             if (!hasCancelled && ((sleeping && state_.screen == Screen::asleep) ||
-                (!sleeping && !refreshNumber && !check && !request && !mode))) {
+                (!sleeping && !refreshNumber && !check && !request && !mode && !readExtra))) {
                 if (sleeping)
                     wake_.wait(lock);
                 else
@@ -352,6 +443,8 @@ void Worker::run() {
 
         if (sleeping) {
             monitor_.close();
+            options_.unbind();
+            nextOption_ = optionCount;
             cancelPending();
             state_.screen = Screen::asleep;
             state_.blue = {};
@@ -360,8 +453,11 @@ void Worker::run() {
                 value.available = false;
             publish();
         } else if (refreshNumber || check) {
-            if (inspect(refreshNumber != 0) || (monitor_.handle() && Clock::now() >= retryAt_))
+            const bool reopened = inspect(refreshNumber != 0);
+            if (reopened || (monitor_.handle() && Clock::now() >= retryAt_)) {
                 refreshReadings();
+                nextOption_ = profileOptionCount;
+            }
             if (refreshNumber) {
                 state_.refreshed = refreshNumber;
                 publish();
@@ -373,9 +469,17 @@ void Worker::run() {
             apply(index, *request);
         } else if (hasCancelled) {
             publish();
+        } else if (readExtra && !sleepingOrStopping()) {
+            if (nextOption_ == gamut) {
+                const auto bindStart = Clock::now();
+                const auto error = options_.bind(*target_);
+                journal_.event("option-driver", bindStart, -1, 0, error);
+            }
+            refreshOption(nextOption_++);
         }
     }
     monitor_.close();
+    options_.close();
 }
 
 }

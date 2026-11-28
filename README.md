@@ -21,6 +21,14 @@ Use the **Language** selector in the top right to switch between **English** and
 
 Existing profiles from the French releases remain in `%LOCALAPPDATA%\AsterEcran\profils.tsv`. The filter's restoration data remains in `HKCU\Software\AsterEcran`. Windows display and power notifications trigger a refresh after reconnection or resume. Aster identifies the AG276QZD2 by its `AOCA610` device ID and disables controls when the display target is ambiguous.
 
+### Version 2 preview
+
+- **Monitor** adds the monitor's volume, mute, video input, panel-native/sRGB/DCI-P3 gamut, on-screen refresh rate counter, crosshair, and USB charging. The input selector asks for confirmation because the screen may lose the current signal. The Windows display settings shortcut opens the system controls for resolution, refresh rate, and orientation.
+- **Rear lighting** adds the monitor's Light FX intensity, effect and color pattern. Turn on the lighting before editing its effect or pattern. Select **Static** and **Custom (monitor)** to edit red, green and blue. The lighting sliders use the monitor's 0–100 channel range.
+- The new hardware controls are enabled in SDR after successful reads. Volume, mute and input use Windows DDC/CI. The other preview controls require a compatible NVIDIA driver for the monitor's extended DDC/CI commands. Local profiles save confirmed brightness and contrast values.
+
+See [the v2 investigation notes](V2_NOTES.md) for the distinction between the two Light FX panels in G-Menu and the open OLED Care work.
+
 ## Build from source
 
 Install Visual Studio 2022 or 2026 (or the matching Build Tools), the **Desktop development with C++** workload, and Windows SDK **10.0.26100.0**. Use CMake 3.21 or later for VS 2022, or CMake 4.2 or later for VS 2026.
@@ -37,12 +45,13 @@ For Visual Studio 2022, use the `"Visual Studio 17 2022"` generator. The build i
 
 ## Diagnostics
 
-Close Aster Display before using the companion DDC/CI probe. With no options it detects the monitor and reads the current settings. `--capabilities` also prints the capability string. `--test-and-restore` changes brightness and contrast by one unit each in SDR and attempts to restore and confirm the original values.
+Close Aster Display before using the companion DDC/CI probe. With no options it detects the monitor and reads brightness and contrast. `--capabilities` also prints the capability string. `--test-and-restore` changes brightness and contrast by one unit each in SDR and attempts to restore and confirm the original values. `--options` reads the v2 monitor and lighting controls.
 
 ```powershell
 .\build\Release\DdcProbe.exe
 .\build\Release\DdcProbe.exe --capabilities
 .\build\Release\DdcProbe.exe --test-and-restore
+.\build\Release\DdcProbe.exe --options
 .\dist\AsterDisplay.exe --log aster-display.log
 ```
 

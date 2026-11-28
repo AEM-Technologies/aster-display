@@ -1,5 +1,5 @@
 #include "profiles.hpp"
-#include "ui_text.hpp"
+#include "option_text.hpp"
 #include "worker.hpp"
 
 #include <commctrl.h>
@@ -35,7 +35,8 @@ Language loadLanguage() {
 }
 constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 constexpr UINT startWork = WM_APP + 2;
-constexpr int width = 576, extraHeight = 116, height = 494 + extraHeight;
+constexpr int width = 576, navigationHeight = 39, extraHeight = 116,
+              height = 494 + extraHeight + navigationHeight;
 constexpr COLORREF background = RGB(21, 29, 26), panel = RGB(29, 39, 34);
 constexpr COLORREF foreground = RGB(237, 242, 230), muted = RGB(174, 190, 178);
 constexpr COLORREF accent = RGB(220, 243, 143), outline = RGB(86, 105, 92);
@@ -45,12 +46,23 @@ enum Id {
     refreshId = 101, saveId, applyId, nameId, profilesId, lightId, contrastId,
     statusId, profileStatusId, lightWantedId, contrastWantedId, lightDetailId, contrastDetailId,
     hdrButtonId, blueButtonId, hdrStateId, blueStateId, modeNoticeId,
-    languageId, languageLabelId
+    languageId, languageLabelId, picturePageId, displayPageId, lightingPageId, windowsDisplayId,
+    optionId = 200
 };
+constexpr size_t lastOptionId = optionId + static_cast<size_t>(optionCount);
+
+enum class Page { picture, display, lighting };
+constexpr std::array pages{ui::mainPage, ui::displayPage, ui::lightPage};
 
 struct Row {
     HWND label{}, wanted{}, slider{}, detail{};
     DWORD maximum{};
+    std::optional<DWORD> requested;
+    uint64_t revision{};
+};
+
+struct OptionRow {
+    HWND label{}, control{}, detail{};
     std::optional<DWORD> requested;
     uint64_t revision{};
 };
@@ -92,12 +104,23 @@ public:
 
 private:
     LRESULT handle(UINT message, WPARAM wParam, LPARAM lParam);
-    HWND control(const wchar_t* type, const wchar_t* caption, DWORD flags, int id = 0);
+    HWND control(const wchar_t* type, const wchar_t* caption, DWORD flags, int id = 0, bool visible = true);
     void createControls();
+    void createOptionPage(Page page);
+    void localizeOption(size_t option);
     void changeLanguage();
     void updateLanguage();
     const wchar_t* tr(ui::Text text) const { return language_ == Language::french ? text.french : text.english; }
     void layout();
+    void layoutOptions();
+    void position(HWND child, size_t face, int x, int y, int width, int height);
+    void showPage(Page page);
+    void showOption(size_t option);
+    void requestOption(size_t option, DWORD value);
+    bool confirmInput();
+    bool canSetOption(size_t option) const;
+    const wchar_t* optionName(size_t option, DWORD value) const;
+    std::wstring settingFeedback(const Setting& setting, uint64_t revision, bool requested) const;
     void showState();
     void showModes();
     void requestMode(Mode mode);
@@ -131,7 +154,11 @@ private:
     HWND name_{}, save_{}, profiles_{}, apply_{};
     HWND languageLabel_{}, languageSelector_{};
     HWND hdrLabel_{}, hdrButton_{}, hdrState_{}, blueLabel_{}, blueButton_{}, blueState_{}, modeNotice_{};
-    std::array<Row, codes.size()> rows_{};
+    std::array<Row, profileOptionCount> rows_{};
+    Page page_{Page::picture};
+    std::array<HWND, pages.size()> pageButtons_{};
+    std::array<OptionRow, optionCount - profileOptionCount> options_{};
+    HWND windowsDisplay_{};
     Snapshot snapshot_{};
     ProfileStore store_;
     std::optional<ui::Text> profileMessage_;
@@ -146,8 +173,8 @@ private:
     uint64_t desiredRefresh_{1};
 };
 
-HWND App::control(const wchar_t* type, const wchar_t* caption, DWORD flags, int id) {
-    return CreateWindowExW(0, type, caption, WS_CHILD | WS_VISIBLE | flags,
+HWND App::control(const wchar_t* type, const wchar_t* caption, DWORD flags, int id, bool visible) {
+    return CreateWindowExW(0, type, caption, WS_CHILD | (visible ? WS_VISIBLE : 0) | flags,
         0, 0, 0, 0, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
         GetModuleHandleW(nullptr), nullptr);
 }
@@ -162,6 +189,8 @@ void App::createControls() {
         SendMessageW(languageSelector_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
     SendMessageW(languageSelector_, CB_SETCURSEL, static_cast<WPARAM>(language_), 0);
     refresh_ = control(WC_BUTTONW, L"", WS_TABSTOP | BS_OWNERDRAW | WS_DISABLED, refreshId);
+    for (size_t i = 0; i < pageButtons_.size(); ++i)
+        pageButtons_[i] = control(WC_BUTTONW, L"", WS_TABSTOP | BS_OWNERDRAW, picturePageId + static_cast<int>(i));
     hdrLabel_ = control(WC_STATICW, L"", SS_LEFT);
     hdrButton_ = control(WC_BUTTONW, L"", WS_TABSTOP | BS_OWNERDRAW | WS_DISABLED, hdrButtonId);
     hdrState_ = control(WC_STATICW, L"", SS_LEFT, hdrStateId);
@@ -186,6 +215,41 @@ void App::createControls() {
     profiles_ = control(WC_COMBOBOXW, L"", choiceStyle | WS_VSCROLL, profilesId);
     apply_ = control(WC_BUTTONW, L"", WS_TABSTOP | BS_OWNERDRAW | WS_DISABLED, applyId);
     profileStatus_ = control(WC_STATICW, L"", SS_LEFT, profileStatusId);
+}
+
+void App::createOptionPage(Page page) {
+    const size_t first = page == Page::display ? profileOptionCount : static_cast<size_t>(lightLevel);
+    const size_t end = page == Page::display ? lightLevel : optionCount;
+    if (options_[first - profileOptionCount].control)
+        return;
+    for (size_t i = first; i < end; ++i) {
+        auto& row = options_[i - profileOptionCount];
+        row.label = control(WC_STATICW, L"", SS_LEFT, 0, false);
+        const int id = optionId + static_cast<int>(i);
+        row.control = sliderOption(i) ? control(TRACKBAR_CLASSW, L"",
+            WS_TABSTOP | WS_DISABLED | TBS_NOTICKS | TBS_TOOLTIPS, id, false) :
+            control(WC_COMBOBOXW, L"", choiceStyle | WS_VSCROLL | WS_DISABLED, id, false);
+        row.detail = control(WC_STATICW, L"", SS_LEFT, 0, false);
+        localizeOption(i);
+    }
+    if (page == Page::display)
+        windowsDisplay_ = control(WC_BUTTONW, tr(ui::windowsDisplay), WS_TABSTOP | BS_OWNERDRAW, windowsDisplayId, false);
+    layoutOptions();
+}
+
+void App::localizeOption(size_t option) {
+    auto& row = options_[option - profileOptionCount];
+    if (!row.control)
+        return;
+    const auto caption = tr(ui::optionLabels[option]);
+    setText(row.label, caption);
+    if (sliderOption(option)) {
+        setText(row.control, caption);
+        return;
+    }
+    SendMessageW(row.control, CB_RESETCONTENT, 0, 0);
+    for (const auto& choice : ui::optionChoices(option))
+        SendMessageW(row.control, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(tr(choice.caption)));
 }
 
 void App::changeLanguage() {
@@ -214,6 +278,12 @@ void App::updateLanguage() {
     SendMessageW(name_, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(tr(ui::profileName)));
     setText(save_, tr(ui::save));
     setText(apply_, tr(ui::apply));
+    for (size_t i = 0; i < pageButtons_.size(); ++i)
+        setText(pageButtons_[i], tr(pages[i]));
+    for (size_t i = profileOptionCount; i < optionCount; ++i)
+        localizeOption(i);
+    if (windowsDisplay_)
+        setText(windowsDisplay_, tr(ui::windowsDisplay));
     showProfileMessage();
     InvalidateRect(profiles_, nullptr, FALSE);
     showState();
@@ -228,8 +298,7 @@ void App::layout() {
     fonts_ = {font(16, FW_NORMAL), font(14, FW_NORMAL), font(37, FW_SEMIBOLD),
               font(24, FW_SEMIBOLD, L"Consolas")};
     const auto put = [&](HWND child, size_t face, int x, int y, int w, int h) {
-        SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(fonts_[face]), FALSE);
-        MoveWindow(child, scale(x), scale(y), scale(w), scale(h), TRUE);
+        position(child, face, x, y, w, h);
     };
     for (const auto combo : {languageSelector_, profiles_}) {
         SendMessageW(combo, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), scale(22));
@@ -241,52 +310,117 @@ void App::layout() {
     put(languageSelector_, 0, 431, 25, 117, 104);
     put(status_, 1, 46, 90, 365, 35);
     put(refresh_, 0, 431, 74, 117, 36);
-    put(hdrLabel_, 0, 41, 135, 229, 21);
-    put(hdrButton_, 0, 41, 161, 229, 31);
-    put(hdrState_, 1, 41, 197, 229, 20);
-    put(blueLabel_, 0, 307, 135, 229, 21);
-    put(blueButton_, 0, 307, 161, 229, 31);
-    put(blueState_, 1, 307, 197, 229, 20);
-    put(modeNotice_, 1, 29, 222, 519, 20);
+    for (size_t i = 0; i < pageButtons_.size(); ++i)
+        put(pageButtons_[i], 0, 28 + 176 * static_cast<int>(i), 120, 168, 32);
+    put(hdrLabel_, 0, 41, 135 + navigationHeight, 229, 21);
+    put(hdrButton_, 0, 41, 161 + navigationHeight, 229, 31);
+    put(hdrState_, 1, 41, 197 + navigationHeight, 229, 20);
+    put(blueLabel_, 0, 307, 135 + navigationHeight, 229, 21);
+    put(blueButton_, 0, 307, 161 + navigationHeight, 229, 31);
+    put(blueState_, 1, 307, 197 + navigationHeight, 229, 20);
+    put(modeNotice_, 1, 29, 222 + navigationHeight, 519, 20);
     for (size_t i = 0; i < rows_.size(); ++i) {
         const auto& row = rows_[i];
-        const int y = 129 + extraHeight + static_cast<int>(i) * 111;
+        const int y = 129 + navigationHeight + extraHeight + static_cast<int>(i) * 111;
         put(row.label, 0, 42, y + 11, 238, 26);
         put(row.wanted, 3, 285, y + 7, 246, 31);
         put(row.slider, 0, 36, y + 40, 502, 25);
         put(row.detail, 1, 42, y + 73, 496, 25);
     }
-    put(profileLabel_, 0, 28, 357 + extraHeight, 220, 24);
-    put(name_, 0, 28, 384 + extraHeight, 328, 29);
-    put(save_, 0, 367, 383 + extraHeight, 181, 31);
-    put(profiles_, 0, 28, 423 + extraHeight, 328, 170);
-    put(apply_, 0, 367, 421 + extraHeight, 181, 31);
-    put(profileStatus_, 1, 28, 460 + extraHeight, 520, 28);
+    put(profileLabel_, 0, 28, 357 + navigationHeight + extraHeight, 220, 24);
+    put(name_, 0, 28, 384 + navigationHeight + extraHeight, 328, 29);
+    put(save_, 0, 367, 383 + navigationHeight + extraHeight, 181, 31);
+    put(profiles_, 0, 28, 423 + navigationHeight + extraHeight, 328, 170);
+    put(apply_, 0, 367, 421 + navigationHeight + extraHeight, 181, 31);
+    put(profileStatus_, 1, 28, 460 + navigationHeight + extraHeight, 520, 28);
+    layoutOptions();
     for (const auto old : previous)
         if (old)
             DeleteObject(old);
-    InvalidateRect(window, nullptr, FALSE);
+    RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
+void App::position(HWND child, size_t face, int x, int y, int w, int h) {
+    if (!child)
+        return;
+    SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(fonts_[face]), FALSE);
+    MoveWindow(child, scale(x), scale(y), scale(w), scale(h), FALSE);
+}
+
+void App::layoutOptions() {
+    for (size_t i = profileOptionCount; i < optionCount; ++i) {
+        const auto& row = options_[i - profileOptionCount];
+        if (!row.control)
+            continue;
+        const int y = 174 + 58 * static_cast<int>(i - (i < lightLevel ? profileOptionCount : lightLevel));
+        position(row.label, 0, 41, y + 2, 219, 24);
+        position(row.control, 0, 267, y, 268, sliderOption(i) ? 27 : 228);
+        position(row.detail, 1, 41, y + 29, 495, 21);
+        if (!sliderOption(i)) {
+            SendMessageW(row.control, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), scale(22));
+            SendMessageW(row.control, CB_SETITEMHEIGHT, 0, scale(25));
+        }
+    }
+    position(windowsDisplay_, 0, 28, 600, 520, 32);
+}
+
+void App::showPage(Page page) {
+    if (page_ == page)
+        return;
+    page_ = page;
+    if (page != Page::picture)
+        createOptionPage(page);
+    const auto show = [](HWND child, bool visible) {
+        if (child && ((GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE) != 0) != visible)
+            SetWindowPos(child, nullptr, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE |
+                SWP_NOZORDER | SWP_NOREDRAW | (visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+    };
+    const bool picture = page == Page::picture;
+    for (const auto child : {hdrLabel_, hdrButton_, hdrState_, blueLabel_, blueButton_, blueState_, modeNotice_,
+                             profileLabel_, name_, save_, profiles_, apply_, profileStatus_})
+        show(child, picture);
+    for (const auto& row : rows_)
+        for (const auto child : {row.label, row.wanted, row.slider, row.detail})
+            show(child, picture);
+    for (size_t i = profileOptionCount; i < optionCount; ++i) {
+        const auto& row = options_[i - profileOptionCount];
+        if (!row.control)
+            continue;
+        const bool visible = page == (i < lightLevel ? Page::display : Page::lighting);
+        if (visible)
+            showOption(i);
+        for (const auto child : {row.label, row.control, row.detail})
+            show(child, visible);
+    }
+    show(windowsDisplay_, page == Page::display);
+    RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
 void App::drawChrome(HDC dc) {
     RECT client{};
     GetClientRect(window, &client);
     FillRect(dc, &client, background_);
-    fill(dc, {scale(28), scale(126), scale(282), scale(218)}, panel);
-    fill(dc, {scale(294), scale(126), scale(548), scale(218)}, panel);
-    for (const int y : {129 + extraHeight, 240 + extraHeight})
-        fill(dc, {scale(28), scale(y), scale(548), scale(y + 101)}, panel);
+    if (page_ == Page::picture) {
+        fill(dc, {scale(28), scale(126 + navigationHeight), scale(282), scale(218 + navigationHeight)}, panel);
+        fill(dc, {scale(294), scale(126 + navigationHeight), scale(548), scale(218 + navigationHeight)}, panel);
+        for (const int y : {129 + navigationHeight + extraHeight, 240 + navigationHeight + extraHeight})
+            fill(dc, {scale(28), scale(y), scale(548), scale(y + 101)}, panel);
+        fill(dc, {scale(28), scale(349 + navigationHeight + extraHeight), scale(548),
+                  scale(350 + navigationHeight + extraHeight)}, outline);
+    } else {
+        const int bottom = page_ == Page::display ? 582 : 523;
+        fill(dc, {scale(28), scale(165), scale(548), scale(bottom)}, panel);
+    }
     const bool live = !displayOff_ && !systemSleep_ && snapshot_.screen == Screen::ready && !waiting_ &&
         std::any_of(snapshot_.settings.begin(), snapshot_.settings.end(), [](const auto& setting) {
             return setting.available;
         });
     fill(dc, {scale(29), scale(94), scale(36), scale(101)}, live ? accent : waiting_ ? muted : alert);
-    fill(dc, {scale(28), scale(349 + extraHeight), scale(548), scale(350 + extraHeight)}, outline);
 }
 
 void App::drawButton(const DRAWITEMSTRUCT& item) {
     const bool enabled = !(item.itemState & ODS_DISABLED);
-    const bool primary = item.CtlID == refreshId;
+    const bool primary = item.CtlID == refreshId || item.CtlID == picturePageId + static_cast<UINT>(page_);
     COLORREF face = primary && enabled ? accent : panel;
     if (item.itemState & ODS_SELECTED)
         face = primary ? RGB(186, 213, 109) : outline;
@@ -297,7 +431,7 @@ void App::drawButton(const DRAWITEMSTRUCT& item) {
     SetTextColor(item.hDC, !enabled ? muted : primary ? ink : foreground);
     if (fonts_[0])
         SelectObject(item.hDC, fonts_[0]);
-    wchar_t caption[48]{};
+    wchar_t caption[96]{};
     GetWindowTextW(item.hwndItem, caption, static_cast<int>(std::size(caption)));
     RECT bounds = item.rcItem;
     DrawTextW(item.hDC, caption, -1, &bounds,
@@ -311,13 +445,15 @@ void App::drawButton(const DRAWITEMSTRUCT& item) {
 void App::drawChoiceItem(const DRAWITEMSTRUCT& item) {
     const bool selected = (item.itemState & ODS_SELECTED) && !(item.itemState & ODS_COMBOBOXEDIT);
     fill(item.hDC, item.rcItem, selected ? accent : panel);
-    wchar_t caption[41]{};
+    wchar_t caption[96]{};
     if (item.itemID == static_cast<UINT>(-1))
-        wcscpy_s(caption, tr(item.CtlID == profilesId ? ui::pickProfile : ui::languageLabel));
+        wcscpy_s(caption, tr(item.CtlID == profilesId ? ui::pickProfile :
+            item.CtlID == languageId ? ui::languageLabel : ui::defaults));
     else
         SendMessageW(item.hwndItem, CB_GETLBTEXT, item.itemID, reinterpret_cast<LPARAM>(caption));
     SetBkMode(item.hDC, TRANSPARENT);
-    SetTextColor(item.hDC, selected ? ink : item.itemID == static_cast<UINT>(-1) ? muted : foreground);
+    SetTextColor(item.hDC, selected ? ink : (item.itemState & ODS_DISABLED) ||
+        item.itemID == static_cast<UINT>(-1) ? muted : foreground);
     SelectObject(item.hDC, fonts_[0]);
     auto bounds = item.rcItem;
     bounds.left += scale(6);
@@ -390,25 +526,136 @@ void App::showRow(size_t i) {
     setText(row.wanted, wanted);
     std::wstring detail = tr(ui::lastConfirmed);
     detail += setting.last ? std::to_wstring(setting.last->value) : L"—";
-    const auto addDetail = [&](ui::Text message, DWORD error = 0) {
-        detail += L"   ·   ";
-        detail += tr(message);
-        detail += hexError(error);
+    detail += settingFeedback(setting, row.revision, row.requested.has_value());
+    setText(row.detail, detail);
+}
+
+std::wstring App::settingFeedback(const Setting& setting, uint64_t revision, bool requested) const {
+    const auto suffix = [&](ui::Text message, DWORD error = 0) {
+        return std::wstring(L"  ·  ") + tr(message) + hexError(error);
     };
-    if (row.requested && setting.completed < row.revision) {
-        addDetail(systemSleep_ || displayOff_ ? ui::displayAsleep : ui::applying);
-    } else if (row.requested && setting.completed == row.revision) {
+    if (requested && setting.completed < revision)
+        return suffix(systemSleep_ || displayOff_ ? ui::displayAsleep : ui::applying);
+    if (requested && setting.completed == revision) {
         switch (setting.result) {
-        case Result::refused: addDetail(ui::writeRefused, setting.writeError); break;
-        case Result::different: addDetail(ui::differentValue); break;
-        case Result::unverified: addDetail(ui::unverified); break;
-        case Result::blocked: addDetail(ui::blocked); break;
+        case Result::refused: return suffix(ui::writeRefused, setting.writeError);
+        case Result::different: return suffix(ui::differentValue);
+        case Result::unverified: return suffix(ui::unverified);
+        case Result::blocked: return suffix(ui::blocked);
         default: break;
         }
     } else if (setting.readError && !waiting_) {
-        addDetail(ui::readError, setting.readError);
+        return setting.readError == ERROR_NOT_SUPPORTED ? suffix(ui::unavailable) : suffix(ui::readError, setting.readError);
+    }
+    return {};
+}
+
+const wchar_t* App::optionName(size_t option, DWORD value) const {
+    for (const auto& choice : ui::optionChoices(option))
+        if (choice.value == value)
+            return tr(choice.caption);
+    return nullptr;
+}
+
+bool App::canSetOption(size_t option) const {
+    return worker_ && !waiting_ && !modePending() && !systemSleep_ && !displayOff_ &&
+        optionAvailable(snapshot_, option) && snapshot_.settings[option].last;
+}
+
+void App::showOption(size_t option) {
+    auto& row = options_[option - profileOptionCount];
+    if (!row.control)
+        return;
+    const auto& setting = snapshot_.settings[option];
+    if (row.requested && setting.completed == row.revision && setting.result == Result::confirmed)
+        row.requested.reset();
+    const auto shown = row.requested ? row.requested : setting.last ? std::optional{setting.last->value} : std::nullopt;
+    auto valueText = [&](std::optional<DWORD> value) -> std::wstring {
+        if (!value)
+            return L"—";
+        if (const auto name = optionName(option, *value))
+            return name;
+        return std::to_wstring(*value);
+    };
+    if (sliderOption(option)) {
+        const auto maximum = setting.last ? setting.last->maximum : 100;
+        if (SendMessageW(row.control, TBM_GETRANGEMAX, 0, 0) != maximum)
+            SendMessageW(row.control, TBM_SETRANGEMAX, TRUE, maximum);
+        const auto position = std::min(shown.value_or(0), maximum);
+        if (SendMessageW(row.control, TBM_GETPOS, 0, 0) != position)
+            SendMessageW(row.control, TBM_SETPOS, TRUE, position);
+        setText(row.label, std::wstring(tr(ui::optionLabels[option])) + L"  " +
+            (row.requested ? L"→ " : L"") + valueText(shown));
+    } else {
+        const auto choices = ui::optionChoices(option);
+        const auto selected = std::find_if(choices.begin(), choices.end(), [&](const auto& choice) {
+            return shown == choice.value;
+        });
+        const auto index = selected == choices.end() ? -1 : selected - choices.begin();
+        if (SendMessageW(row.control, CB_GETCURSEL, 0, 0) != index)
+            SendMessageW(row.control, CB_SETCURSEL, index, 0);
+    }
+    EnableWindow(row.control, canSetOption(option));
+
+    std::wstring detail;
+    if (row.requested && !sliderOption(option))
+        detail = L"→ " + valueText(row.requested) + L"  ·  ";
+    detail += tr(ui::lastConfirmed);
+    detail += valueText(setting.last ? std::optional{setting.last->value} : std::nullopt);
+    const auto feedback = settingFeedback(setting, row.revision, row.requested.has_value());
+    detail += feedback;
+    if (feedback.empty() && setting.available && !optionAvailable(snapshot_, option) && snapshot_.screen == Screen::ready) {
+        const auto& level = snapshot_.settings[lightLevel];
+        if (option == gamut && snapshot_.blue.mode != Blue::unavailable)
+            detail += std::wstring(L"  ·  ") + tr(ui::restoreFilterFirst);
+        if (option >= lightEffect && level.last && level.last->value == 0)
+            detail += std::wstring(L"  ·  ") + tr(ui::enableLightingFirst);
+        else if (option >= lightRed)
+            detail += std::wstring(L"  ·  ") + tr(ui::staticCustom);
     }
     setText(row.detail, detail);
+}
+
+bool App::confirmInput() {
+    const TASKDIALOG_BUTTON buttons[]{{IDYES, tr(ui::switchInput)}, {IDCANCEL, tr(ui::cancel)}};
+    TASKDIALOGCONFIG dialog{};
+    dialog.cbSize = sizeof(dialog);
+    dialog.hwndParent = window;
+    dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+    dialog.pszWindowTitle = title;
+    dialog.pszMainInstruction = tr(ui::confirmInput);
+    dialog.pszContent = tr(ui::inputHint);
+    dialog.cButtons = static_cast<UINT>(std::size(buttons));
+    dialog.pButtons = buttons;
+    dialog.nDefaultButton = IDCANCEL;
+    int selected{};
+    return SUCCEEDED(TaskDialogIndirect(&dialog, &selected, nullptr, nullptr)) && selected == IDYES;
+}
+
+void App::requestOption(size_t option, DWORD value) {
+    auto& row = options_[option - profileOptionCount];
+    const auto& current = snapshot_.settings[option];
+    if (!canSetOption(option) || value > current.last->maximum ||
+        (row.requested == value && current.completed < row.revision) ||
+        (!row.requested && value == current.last->value)) {
+        showOption(option);
+        return;
+    }
+    if (option == input) {
+        const auto connection = snapshot_.connection;
+        if (!confirmInput() || connection != snapshot_.connection || !canSetOption(option)) {
+            showOption(option);
+            return;
+        }
+    }
+    const auto start = Clock::now();
+    row.requested = value;
+    row.revision = ++revision_;
+    showOption(option);
+    UpdateWindow(row.label);
+    UpdateWindow(row.detail);
+    worker_->submit(option, value, row.revision);
+    journal_.event("ui-request", start, static_cast<int>(option), value);
 }
 
 void App::showState() {
@@ -443,6 +690,8 @@ void App::showState() {
     showModes();
     for (size_t i = 0; i < rows_.size(); ++i)
         showRow(i);
+    for (size_t i = profileOptionCount; i < optionCount; ++i)
+        showOption(i);
     profileButtons();
     RECT box{scale(26), scale(88), scale(40), scale(108)};
     InvalidateRect(window, &box, FALSE);
@@ -454,7 +703,7 @@ void App::showModes() {
     const bool idle = worker_ && !waiting_ && !modePending() && !systemSleep_ && !displayOff_;
     const bool hdrOn = hdr.enabled.value_or(false);
     const bool canHdr = hdr.supported && hdr.enabled.has_value() && snapshot_.screen != Screen::ambiguous;
-    const bool canBlue = blue.mode != Blue::unavailable && snapshot_.screen == Screen::ready;
+    const bool canBlue = blue.mode != Blue::unavailable && snapshot_.screen == Screen::ready && nativeGamut(snapshot_);
 
     setText(hdrButton_, hdrOn ? tr(ui::goSdr) : tr(ui::enableHdr));
     setText(blueButton_, blue.mode == Blue::restore ? tr(ui::restoreColors) :
@@ -472,6 +721,8 @@ void App::showModes() {
         filterState = tr(ui::applyingColors);
     else if (snapshot_.screen == Screen::hdr || snapshot_.screen == Screen::hdrUnknown)
         filterState = tr(ui::sdrOnly);
+    else if (!nativeGamut(snapshot_))
+        filterState = tr(ui::selectNativeGamut);
     else {
         switch (blue.mode) {
         case Blue::off: filterState = tr(ui::filterOff); break;
@@ -544,6 +795,11 @@ void App::refresh(bool topology) {
         for (size_t i = 0; i < rows_.size(); ++i) {
             if (snapshot_.settings[i].completed >= rows_[i].revision)
                 rows_[i].requested.reset();
+        }
+        for (size_t i = profileOptionCount; i < optionCount; ++i) {
+            auto& row = options_[i - profileOptionCount];
+            if (snapshot_.settings[i].completed >= row.revision)
+                row.requested.reset();
         }
     }
     desiredRefresh_ = worker_->refresh(topology);
@@ -700,10 +956,24 @@ LRESULT App::handle(UINT message, WPARAM wParam, LPARAM lParam) {
             for (size_t i = 0; i < rows_.size(); ++i)
                 if (rows_[i].slider == reinterpret_cast<HWND>(lParam) && LOWORD(wParam) != TB_ENDTRACK)
                     request(i, static_cast<DWORD>(SendMessageW(rows_[i].slider, TBM_GETPOS, 0, 0)));
+            for (const size_t option : {volume, lightRed, lightGreen, lightBlue}) {
+                const auto slider = options_[option - profileOptionCount].control;
+                if (slider && slider == reinterpret_cast<HWND>(lParam) && LOWORD(wParam) != TB_ENDTRACK)
+                    requestOption(option, static_cast<DWORD>(SendMessageW(slider, TBM_GETPOS, 0, 0)));
+            }
         }
         return 0;
-    case WM_COMMAND:
-        switch (LOWORD(wParam)) {
+    case WM_COMMAND: {
+        const auto id = LOWORD(wParam);
+        if (id >= optionId + profileOptionCount && id < lastOptionId && HIWORD(wParam) == CBN_SELCHANGE) {
+            const size_t option = id - optionId;
+            const auto item = SendMessageW(reinterpret_cast<HWND>(lParam), CB_GETCURSEL, 0, 0);
+            const auto choices = ui::optionChoices(option);
+            if (item >= 0 && static_cast<size_t>(item) < choices.size())
+                requestOption(option, choices[static_cast<size_t>(item)].value);
+            return 0;
+        }
+        switch (id) {
         case refreshId: if (HIWORD(wParam) == BN_CLICKED && IsWindowEnabled(refresh_)) refresh(); break;
         case hdrButtonId: if (HIWORD(wParam) == BN_CLICKED) requestMode(Mode::hdr); break;
         case blueButtonId: if (HIWORD(wParam) == BN_CLICKED) requestMode(Mode::blue); break;
@@ -712,8 +982,17 @@ LRESULT App::handle(UINT message, WPARAM wParam, LPARAM lParam) {
         case languageId: if (HIWORD(wParam) == CBN_SELCHANGE) changeLanguage(); break;
         case saveId: if (HIWORD(wParam) == BN_CLICKED && IsWindowEnabled(save_)) saveProfile(); break;
         case applyId: if (HIWORD(wParam) == BN_CLICKED && IsWindowEnabled(apply_)) applyProfile(); break;
+        case picturePageId: case displayPageId: case lightingPageId:
+            if (HIWORD(wParam) == BN_CLICKED)
+                showPage(static_cast<Page>(id - picturePageId));
+            break;
+        case windowsDisplayId:
+            if (HIWORD(wParam) == BN_CLICKED)
+                ShellExecuteW(window, L"open", L"ms-settings:display", nullptr, nullptr, SW_SHOWNORMAL);
+            break;
         }
         return 0;
+    }
     case WM_DISPLAYCHANGE:
         refresh(true);
         return 0;
@@ -757,7 +1036,7 @@ LRESULT App::handle(UINT message, WPARAM wParam, LPARAM lParam) {
     }
     case WM_MEASUREITEM: {
         auto& item = *reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
-        if (item.CtlID == profilesId || item.CtlID == languageId) {
+        if (item.CtlID == profilesId || item.CtlID == languageId || item.CtlID >= optionId) {
             item.itemHeight = scale(25);
             return TRUE;
         }
@@ -765,7 +1044,7 @@ LRESULT App::handle(UINT message, WPARAM wParam, LPARAM lParam) {
     }
     case WM_DRAWITEM: {
         const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
-        if (item.CtlID == profilesId || item.CtlID == languageId)
+        if (item.CtlID == profilesId || item.CtlID == languageId || item.CtlID >= optionId)
             drawChoiceItem(item);
         else
             drawButton(item);
@@ -773,21 +1052,27 @@ LRESULT App::handle(UINT message, WPARAM wParam, LPARAM lParam) {
     }
     case WM_NOTIFY: {
         const auto& item = *reinterpret_cast<const NMHDR*>(lParam);
-        if (item.code == NM_CUSTOMDRAW && (item.idFrom == lightId || item.idFrom == contrastId))
+        if (item.code == NM_CUSTOMDRAW && (item.idFrom == lightId || item.idFrom == contrastId ||
+            (item.idFrom >= optionId + profileOptionCount && item.idFrom < lastOptionId &&
+             sliderOption(item.idFrom - optionId))))
             return drawSlider(*reinterpret_cast<const NMCUSTOMDRAW*>(lParam));
         break;
     }
     case WM_CTLCOLORSTATIC: {
         const auto dc = reinterpret_cast<HDC>(wParam);
         const auto child = reinterpret_cast<HWND>(lParam);
-        const bool inside = child == hdrLabel_ || child == hdrState_ || child == blueLabel_ || child == blueState_ ||
+        const bool monitorPanel = std::any_of(options_.begin(), options_.end(), [&](const OptionRow& row) {
+            return child == row.label || child == row.detail || child == row.control;
+        });
+        const bool inside = monitorPanel || child == hdrLabel_ || child == hdrState_ || child == blueLabel_ || child == blueState_ ||
             std::any_of(rows_.begin(), rows_.end(), [&](const Row& row) {
             return child == row.label || child == row.wanted || child == row.detail || child == row.slider;
         });
         const bool wants = child == rows_[0].wanted || child == rows_[1].wanted;
         const bool secondary = child == status_ || child == profileStatus_ || child == hdrState_ || child == blueState_ ||
             child == languageLabel_ ||
-            child == rows_[0].detail || child == rows_[1].detail;
+            child == rows_[0].detail || child == rows_[1].detail ||
+            std::any_of(options_.begin(), options_.end(), [&](const OptionRow& row) { return child == row.detail; });
         SetBkColor(dc, inside ? panel : background);
         SetTextColor(dc, child == modeNotice_ ? alert : wants ? accent : secondary ? muted : foreground);
         return reinterpret_cast<LRESULT>(inside ? panel_ : background_);
